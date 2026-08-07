@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/007gzs/cursor-langfuse/master/insta
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/007gzs/cursor-langfuse/master/install.ps1 | iex
+iex (irm https://raw.githubusercontent.com/007gzs/cursor-langfuse/master/install.ps1)
 ```
 
 The installer will:
@@ -47,7 +47,7 @@ VERSION=0.1.0 curl -fsSL https://raw.githubusercontent.com/007gzs/cursor-langfus
 
 ```powershell
 $env:VERSION = "0.1.0"
-irm https://raw.githubusercontent.com/007gzs/cursor-langfuse/master/install.ps1 | iex
+iex (irm https://raw.githubusercontent.com/007gzs/cursor-langfuse/master/install.ps1)
 ```
 
 ## Configuration
