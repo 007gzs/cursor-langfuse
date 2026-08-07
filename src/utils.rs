@@ -4,11 +4,25 @@ use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::process::Command;
 
+/// Strip leading UTF-8 BOM(s). Cursor on Windows may prepend one or more via PowerShell piping.
+fn strip_leading_bom(s: &str) -> &str {
+    let mut s = s;
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('\u{FEFF}') {
+            s = rest;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
 /// Read and parse JSON input from stdin (Cursor hooks pass data via stdin).
 pub fn read_stdin() -> anyhow::Result<HookInput> {
     let mut data = String::new();
     io::stdin().read_to_string(&mut data)?;
-    let input: HookInput = serde_json::from_str(&data)
+    let data = strip_leading_bom(&data);
+    let input: HookInput = serde_json::from_str(data)
         .map_err(|e| anyhow::anyhow!("Failed to parse JSON from stdin: {e}"))?;
     Ok(input)
 }
@@ -403,5 +417,24 @@ mod tests {
         assert!(tags.contains(&"cursor".to_string()));
         assert!(tags.contains(&"shell".to_string()));
         assert!(tags.contains(&"agent".to_string()));
+    }
+
+    #[test]
+    fn strip_leading_bom_handles_windows_cursor_payload() {
+        let plain = r#"{"hook_event_name":"afterAgentThought"}"#;
+        assert_eq!(strip_leading_bom(plain), plain);
+
+        let one_bom = format!("\u{FEFF}{plain}");
+        assert_eq!(strip_leading_bom(&one_bom), plain);
+
+        // Cursor on Windows has been observed to double-BOM via PowerShell piping.
+        let two_bom = format!("\u{FEFF}\u{FEFF}{plain}");
+        assert_eq!(strip_leading_bom(&two_bom), plain);
+
+        let bom_with_ws = format!("\u{FEFF} \n{plain}");
+        assert_eq!(strip_leading_bom(&bom_with_ws), plain);
+
+        let parsed: HookInput = serde_json::from_str(strip_leading_bom(&two_bom)).unwrap();
+        assert_eq!(parsed.hook_event_name.as_deref(), Some("afterAgentThought"));
     }
 }
