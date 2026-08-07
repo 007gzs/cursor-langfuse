@@ -1,0 +1,270 @@
+use crate::types::{Edit, EditStats, HookInput};
+use std::collections::BTreeSet;
+use std::io::{self, Read};
+
+/// Read and parse JSON input from stdin (Cursor hooks pass data via stdin).
+pub fn read_stdin() -> anyhow::Result<HookInput> {
+    let mut data = String::new();
+    io::stdin().read_to_string(&mut data)?;
+    let input: HookInput = serde_json::from_str(&data)
+        .map_err(|e| anyhow::anyhow!("Failed to parse JSON from stdin: {e}"))?;
+    Ok(input)
+}
+
+/// Generate a descriptive trace name from the prompt.
+pub fn generate_trace_name(prompt: Option<&str>, model: Option<&str>) -> String {
+    let Some(prompt) = prompt.filter(|p| !p.is_empty()) else {
+        return format!("Cursor {}", model.unwrap_or("Agent"));
+    };
+
+    let cleaned: String = prompt
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    const MAX_LENGTH: usize = 50;
+    if cleaned.len() <= MAX_LENGTH {
+        return cleaned;
+    }
+
+    let truncated: String = cleaned.chars().take(MAX_LENGTH).collect();
+    if let Some(last_space) = truncated.rfind(' ') {
+        if last_space > 30 {
+            return format!("{}...", &truncated[..last_space]);
+        }
+    }
+    format!("{truncated}...")
+}
+
+/// Workspace-derived session prefix: `cursor-{folder}` or `cursor-default-session`.
+fn workspace_session_prefix(workspace_roots: Option<&[String]>) -> String {
+    let Some(roots) = workspace_roots.filter(|r| !r.is_empty()) else {
+        return "cursor-default-session".to_string();
+    };
+
+    let root = &roots[0];
+    let folder_name = root.rsplit('/').next().unwrap_or(root);
+    format!("cursor-{folder_name}")
+}
+
+/// Resolve Langfuse session id: `cursor-{workspace}` (or default) prefixed to Cursor's `session_id`.
+pub fn generate_session_id(session_id: Option<&str>, workspace_roots: Option<&[String]>) -> String {
+    let prefix = workspace_session_prefix(workspace_roots);
+
+    if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{prefix}-{id}")
+    } else {
+        prefix
+    }
+}
+
+/// Generate dynamic tags based on hook activity.
+pub fn generate_tags(hook_name: &str, input: &HookInput) -> Vec<String> {
+    let mut tags: BTreeSet<String> = BTreeSet::new();
+    tags.insert("cursor".to_string());
+
+    if hook_name.contains("Tab") {
+        tags.insert("tab".to_string());
+    } else {
+        tags.insert("agent".to_string());
+    }
+
+    if let Some(model) = &input.model {
+        let model_tag: String = model
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let model_tag = model_tag
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let model_tag: String = model_tag.chars().take(30).collect();
+        if !model_tag.is_empty() {
+            tags.insert(model_tag);
+        }
+    }
+
+    match hook_name {
+        "beforeShellExecution" | "afterShellExecution" => {
+            tags.insert("shell".to_string());
+        }
+        "beforeMCPExecution" | "afterMCPExecution" => {
+            tags.insert("mcp".to_string());
+            if let Some(tool) = &input.tool_name {
+                let tool_tag: String = tool.to_lowercase().chars().take(20).collect();
+                tags.insert(format!("mcp-{tool_tag}"));
+            }
+        }
+        "beforeReadFile" | "afterFileEdit" | "beforeTabFileRead" | "afterTabFileEdit" => {
+            tags.insert("file-ops".to_string());
+        }
+        "afterAgentThought" => {
+            tags.insert("thinking".to_string());
+        }
+        _ => {}
+    }
+
+    tags.into_iter().collect()
+}
+
+/// Determine observation level from status.
+pub fn determine_level(status: Option<&str>, is_blocked: bool) -> &'static str {
+    if is_blocked {
+        return "WARNING";
+    }
+    match status {
+        Some("error") => "ERROR",
+        Some("aborted") => "WARNING",
+        _ => "DEFAULT",
+    }
+}
+
+/// Calculate edit statistics from an array of edits.
+pub fn calculate_edit_stats(edits: Option<&[Edit]>) -> EditStats {
+    let Some(edits) = edits else {
+        return EditStats::default();
+    };
+
+    let mut lines_added = 0usize;
+    let mut lines_removed = 0usize;
+
+    for edit in edits {
+        let old_lines = edit.old_string.as_deref().unwrap_or("").split('\n').count();
+        let new_lines = edit.new_string.as_deref().unwrap_or("").split('\n').count();
+
+        if new_lines > old_lines {
+            lines_added += new_lines - old_lines;
+        } else if old_lines > new_lines {
+            lines_removed += old_lines - new_lines;
+        }
+    }
+
+    EditStats {
+        edit_count: edits.len(),
+        lines_added,
+        lines_removed,
+        net_change: lines_added as i64 - lines_removed as i64,
+    }
+}
+
+/// Extract file extension from a file path.
+pub fn get_file_extension(file_path: Option<&str>) -> String {
+    let Some(path) = file_path.filter(|p| !p.is_empty()) else {
+        return "unknown".to_string();
+    };
+    match path.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && !ext.contains('/') => ext.to_lowercase(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Format duration in milliseconds to a human-readable string.
+pub fn format_duration(ms: Option<f64>) -> String {
+    let Some(ms) = ms.filter(|&m| m >= 0.0) else {
+        return "0ms".to_string();
+    };
+
+    if ms < 1000.0 {
+        return format!("{}ms", ms as i64);
+    }
+    if ms < 60_000.0 {
+        return format!("{:.1}s", ms / 1000.0);
+    }
+    let minutes = (ms / 60_000.0).floor() as i64;
+    let seconds = ((ms % 60_000.0) / 1000.0).round() as i64;
+    format!("{minutes}m {seconds}s")
+}
+
+/// Truncate a string to at most `max` characters.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+/// File name from path (last segment).
+pub fn file_name(path: Option<&str>) -> &str {
+    path.and_then(|p| p.rsplit('/').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Edit;
+
+    #[test]
+    fn trace_name_truncates_at_word() {
+        let prompt = "implement a robust langfuse integration for cursor hooks today please";
+        let name = generate_trace_name(Some(prompt), Some("model"));
+        assert!(name.ends_with("..."));
+        assert!(name.len() <= 53);
+    }
+
+    #[test]
+    fn session_id_prefixes_native_with_workspace() {
+        let roots = vec!["/data/work/git/cursor-langfuse".to_string()];
+        assert_eq!(
+            generate_session_id(Some("native-session-abc"), Some(&roots)),
+            "cursor-cursor-langfuse-native-session-abc"
+        );
+    }
+
+    #[test]
+    fn session_id_prefixes_native_with_default() {
+        assert_eq!(
+            generate_session_id(Some("native-session-abc"), None),
+            "cursor-default-session-native-session-abc"
+        );
+    }
+
+    #[test]
+    fn session_id_falls_back_to_workspace_prefix_only() {
+        let roots = vec!["/data/work/git/cursor-langfuse".to_string()];
+        assert_eq!(
+            generate_session_id(None, Some(&roots)),
+            "cursor-cursor-langfuse"
+        );
+        assert_eq!(
+            generate_session_id(Some(""), Some(&roots)),
+            "cursor-cursor-langfuse"
+        );
+    }
+
+    #[test]
+    fn edit_stats_count_lines() {
+        let edits = vec![Edit {
+            old_string: Some("a\nb".into()),
+            new_string: Some("a\nb\nc\nd".into()),
+            range: None,
+            old_line: None,
+            new_line: None,
+        }];
+        let stats = calculate_edit_stats(Some(&edits));
+        assert_eq!(stats.edit_count, 1);
+        assert_eq!(stats.lines_added, 2);
+        assert_eq!(stats.net_change, 2);
+    }
+
+    #[test]
+    fn tags_include_shell() {
+        let input: crate::types::HookInput =
+            serde_json::from_str(r#"{"model":"Claude-3.5"}"#).unwrap();
+        let tags = generate_tags("beforeShellExecution", &input);
+        assert!(tags.contains(&"cursor".to_string()));
+        assert!(tags.contains(&"shell".to_string()));
+        assert!(tags.contains(&"agent".to_string()));
+    }
+}

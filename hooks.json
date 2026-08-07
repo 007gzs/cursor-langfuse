@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "afterAgentResponse": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "afterAgentThought": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "beforeMCPExecution": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "afterMCPExecution": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "beforeReadFile": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "afterFileEdit": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "stop": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "beforeTabFileRead": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
+    "afterTabFileEdit": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ]
+  }
+}

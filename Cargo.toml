@@ -1,0 +1,28 @@
+[package]
+name = "cursor-langfuse"
+version = "0.1.0"
+edition = "2021"
+description = "Cursor hooks integration with Langfuse for observability"
+license = "MIT"
+repository = "https://github.com/007gzs/cursor-langfuse"
+authors = ["007gzs <007gzs@gmail.com>"]
+readme = "README.md"
+keywords = ["cursor", "langfuse", "ai-coding", "llm", "agent"]
+
+[[bin]]
+name = "cursor-langfuse"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+dotenvy = "0.15"
+opentelemetry = "0.31"
+opentelemetry-langfuse = "0.6.1"
+opentelemetry-otlp = { version = "0.31", features = ["http-proto", "reqwest-client"] }
+opentelemetry_sdk = { version = "0.31", features = ["trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
