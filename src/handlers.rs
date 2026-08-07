@@ -25,6 +25,7 @@ pub fn route_hook_handler(
         "beforeReadFile" => handle_before_read_file(trace, input),
         "afterFileEdit" => handle_after_file_edit(trace, input),
         "stop" => handle_stop(trace, input),
+        "preCompact" => handle_pre_compact(trace, input),
         "beforeTabFileRead" => handle_before_tab_file_read(trace, input),
         "afterTabFileEdit" => handle_after_tab_file_edit(trace, input),
         other => {
@@ -49,7 +50,8 @@ fn handle_before_submit_prompt(
     let mut parent = ObservationBuilder::new("User Prompt")
         .with_type(ObservationType::Generation)
         .input(json!(prompt))
-        .model(input.model.clone())
+        .with_hook_model(input)
+        .with_hook_usage(input)
         .trace_input(json!(input.prompt.clone().unwrap_or_default()))
         .metadata("prompt_preview", preview)
         .metadata(
@@ -113,7 +115,8 @@ fn handle_after_agent_response(
     let mut builder = ObservationBuilder::new("Agent Response")
         .with_type(ObservationType::Generation)
         .output(json!(text.clone()))
-        .model(input.model.clone())
+        .with_hook_model(input)
+        .with_hook_usage(input)
         .trace_output(json!(text))
         .metadata("response_length", response_length)
         .metadata("line_count", line_count);
@@ -134,6 +137,8 @@ fn handle_after_agent_thought(
     let mut builder = ObservationBuilder::new("Agent Thinking")
         .input(json!({ "type": "thinking" }))
         .output(json!(text.clone()))
+        .with_hook_model(input)
+        .with_hook_usage(input)
         .metadata("duration_ms", input.duration_ms)
         .metadata("duration_formatted", format_duration(input.duration_ms))
         .metadata("thinking_length", text.len());
@@ -311,6 +316,8 @@ fn handle_stop(trace: &ConversationTrace, input: &HookInput) -> Result<Option<Va
     let mut builder = ObservationBuilder::new("Agent Stopped")
         .with_type(ObservationType::Event)
         .level(level)
+        .with_hook_model(input)
+        .with_hook_usage(input)
         .metadata("status", input.status.clone())
         .metadata("loop_count", input.loop_count);
 
@@ -326,6 +333,42 @@ fn handle_stop(trace: &ConversationTrace, input: &HookInput) -> Result<Option<Va
     }
 
     Ok(Some(json!({})))
+}
+
+fn handle_pre_compact(trace: &ConversationTrace, input: &HookInput) -> Result<Option<Value>> {
+    let mut builder = ObservationBuilder::new("Context Compact")
+        .with_type(ObservationType::Event)
+        .with_hook_model(input)
+        .with_hook_usage(input)
+        .input(json!({
+            "trigger": input.trigger,
+            "context_usage_percent": input.context_usage_percent,
+            "context_tokens": input.context_tokens,
+            "context_window_size": input.context_window_size,
+            "message_count": input.message_count,
+            "messages_to_compact": input.messages_to_compact,
+            "is_first_compaction": input.is_first_compaction,
+        }))
+        .metadata("trigger", input.trigger.clone())
+        .metadata("context_usage_percent", input.context_usage_percent)
+        .metadata("context_tokens", input.context_tokens)
+        .metadata("context_window_size", input.context_window_size)
+        .metadata("message_count", input.message_count)
+        .metadata("messages_to_compact", input.messages_to_compact)
+        .metadata("is_first_compaction", input.is_first_compaction);
+
+    if let Some(ref gid) = input.generation_id {
+        builder = builder.metadata("generation_id", gid.clone());
+    }
+
+    // Context-window tokens are the only token-related fields Cursor exposes today.
+    if let Some(tokens) = input.context_tokens {
+        builder = builder.metadata("context_tokens_reported", tokens);
+    }
+
+    trace.emit(builder);
+    add_tags_to_trace(trace, &generate_tags("preCompact", input));
+    Ok(None)
 }
 
 fn handle_before_tab_file_read(

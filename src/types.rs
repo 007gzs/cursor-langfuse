@@ -9,6 +9,10 @@ pub struct HookInput {
     pub session_id: Option<String>,
     pub generation_id: Option<String>,
     pub model: Option<String>,
+    /// Structured model id when available (Cursor common schema).
+    pub model_id: Option<String>,
+    /// Selected model parameters (thinking / context / effort, etc.).
+    pub model_params: Option<Vec<ModelParam>>,
     pub prompt: Option<String>,
     pub text: Option<String>,
     pub command: Option<String>,
@@ -28,6 +32,32 @@ pub struct HookInput {
     pub workspace_roots: Option<Vec<String>>,
     pub cursor_version: Option<String>,
     pub user_email: Option<String>,
+    /// preCompact: context window usage percent (0-100).
+    pub context_usage_percent: Option<f64>,
+    /// preCompact: current context token count.
+    pub context_tokens: Option<f64>,
+    /// preCompact: max context window size in tokens.
+    pub context_window_size: Option<f64>,
+    pub message_count: Option<f64>,
+    pub messages_to_compact: Option<f64>,
+    pub is_first_compaction: Option<bool>,
+    pub trigger: Option<String>,
+    /// Optional usage object if Cursor adds it later (or via unofficial payloads).
+    pub usage: Option<Value>,
+    pub token_usage: Option<Value>,
+    pub input_tokens: Option<f64>,
+    pub output_tokens: Option<f64>,
+    pub prompt_tokens: Option<f64>,
+    pub completion_tokens: Option<f64>,
+    pub total_tokens: Option<f64>,
+    pub cost_usd: Option<f64>,
+    pub total_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ModelParam {
+    pub id: Option<String>,
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

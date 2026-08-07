@@ -1,6 +1,8 @@
 use crate::types::{Edit, EditStats, HookInput};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
+use std::process::Command;
 
 /// Read and parse JSON input from stdin (Cursor hooks pass data via stdin).
 pub fn read_stdin() -> anyhow::Result<HookInput> {
@@ -37,25 +39,139 @@ pub fn generate_trace_name(prompt: Option<&str>, model: Option<&str>) -> String 
     format!("{truncated}...")
 }
 
-/// Workspace-derived session prefix: `cursor-{folder}` or `cursor-default-session`.
-fn workspace_session_prefix(workspace_roots: Option<&[String]>) -> String {
+/// Sanitize a session-id component (hostname / folder) for stable Langfuse keys.
+pub fn sanitize_session_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned.chars().take(63).collect()
+    }
+}
+
+/// Resolve local hostname (env → `hostname` command → fallback).
+pub fn hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    if let Ok(output) = Command::new("hostname").output() {
+        if output.status.success() {
+            let value = String::from_utf8_lossy(&output.stdout);
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+
+    "unknown-host".to_string()
+}
+
+/// Workspace folder tag used inside session ids.
+fn workspace_folder_tag(workspace_roots: Option<&[String]>) -> String {
     let Some(roots) = workspace_roots.filter(|r| !r.is_empty()) else {
-        return "cursor-default-session".to_string();
+        return "default-session".to_string();
     };
 
     let root = &roots[0];
-    let folder_name = root.rsplit('/').next().unwrap_or(root);
-    format!("cursor-{folder_name}")
+    let folder_name = root.rsplit(['/', '\\']).next().unwrap_or(root);
+    sanitize_session_component(folder_name)
 }
 
-/// Resolve Langfuse session id: `cursor-{workspace}` (or default) prefixed to Cursor's `session_id`.
+/// Resolve Langfuse session id:
+/// `cursor-{hostname}-{workspace}-{cursor_session_id}` (workspace/default when session missing).
 pub fn generate_session_id(session_id: Option<&str>, workspace_roots: Option<&[String]>) -> String {
-    let prefix = workspace_session_prefix(workspace_roots);
+    generate_session_id_with_host(session_id, workspace_roots, &hostname())
+}
+
+pub fn generate_session_id_with_host(
+    session_id: Option<&str>,
+    workspace_roots: Option<&[String]>,
+    host: &str,
+) -> String {
+    let host = sanitize_session_component(host);
+    let folder = workspace_folder_tag(workspace_roots);
+    let prefix = format!("cursor-{host}-{folder}");
 
     if let Some(id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         format!("{prefix}-{id}")
     } else {
         prefix
+    }
+}
+
+/// Prefer legacy `model`, then structured `model_id`.
+pub fn resolved_model(input: &HookInput) -> Option<String> {
+    input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            input
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+/// Collect token/cost fields when Cursor (or future payloads) provides them.
+pub fn extract_usage_metadata(input: &HookInput) -> Option<Value> {
+    let mut map = Map::new();
+
+    let mut push_num = |key: &str, value: Option<f64>| {
+        if let Some(v) = value {
+            map.insert(key.to_string(), json!(v));
+        }
+    };
+
+    push_num("input_tokens", input.input_tokens);
+    push_num("output_tokens", input.output_tokens);
+    push_num("prompt_tokens", input.prompt_tokens);
+    push_num("completion_tokens", input.completion_tokens);
+    push_num("total_tokens", input.total_tokens);
+    push_num("cost_usd", input.cost_usd);
+    push_num("total_cost_usd", input.total_cost_usd);
+
+    if let Some(usage) = &input.usage {
+        if !usage.is_null() {
+            map.insert("usage".to_string(), usage.clone());
+        }
+    }
+    if let Some(token_usage) = &input.token_usage {
+        if !token_usage.is_null() {
+            map.insert("token_usage".to_string(), token_usage.clone());
+        }
+    }
+
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
     }
 }
 
@@ -70,7 +186,7 @@ pub fn generate_tags(hook_name: &str, input: &HookInput) -> Vec<String> {
         tags.insert("agent".to_string());
     }
 
-    if let Some(model) = &input.model {
+    if let Some(model) = resolved_model(input) {
         let model_tag: String = model
             .to_lowercase()
             .chars()
@@ -109,6 +225,9 @@ pub fn generate_tags(hook_name: &str, input: &HookInput) -> Vec<String> {
         }
         "afterAgentThought" => {
             tags.insert("thinking".to_string());
+        }
+        "preCompact" => {
+            tags.insert("compact".to_string());
         }
         _ => {}
     }
@@ -214,33 +333,51 @@ mod tests {
     }
 
     #[test]
-    fn session_id_prefixes_native_with_workspace() {
+    fn session_id_includes_hostname_and_workspace() {
         let roots = vec!["/data/work/git/cursor-langfuse".to_string()];
         assert_eq!(
-            generate_session_id(Some("native-session-abc"), Some(&roots)),
-            "cursor-cursor-langfuse-native-session-abc"
+            generate_session_id_with_host(Some("native-session-abc"), Some(&roots), "Dev-Host.1"),
+            "cursor-dev-host-1-cursor-langfuse-native-session-abc"
         );
     }
 
     #[test]
-    fn session_id_prefixes_native_with_default() {
+    fn session_id_includes_hostname_with_default_workspace() {
         assert_eq!(
-            generate_session_id(Some("native-session-abc"), None),
-            "cursor-default-session-native-session-abc"
+            generate_session_id_with_host(Some("native-session-abc"), None, "myhost"),
+            "cursor-myhost-default-session-native-session-abc"
         );
     }
 
     #[test]
-    fn session_id_falls_back_to_workspace_prefix_only() {
+    fn session_id_falls_back_to_host_workspace_prefix_only() {
         let roots = vec!["/data/work/git/cursor-langfuse".to_string()];
         assert_eq!(
-            generate_session_id(None, Some(&roots)),
-            "cursor-cursor-langfuse"
+            generate_session_id_with_host(None, Some(&roots), "myhost"),
+            "cursor-myhost-cursor-langfuse"
         );
         assert_eq!(
-            generate_session_id(Some(""), Some(&roots)),
-            "cursor-cursor-langfuse"
+            generate_session_id_with_host(Some(""), Some(&roots), "myhost"),
+            "cursor-myhost-cursor-langfuse"
         );
+    }
+
+    #[test]
+    fn extract_usage_metadata_collects_present_fields() {
+        let input: HookInput = serde_json::from_str(
+            r#"{
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "total_cost_usd": 0.01,
+                "usage": {"cache_read": 5}
+            }"#,
+        )
+        .unwrap();
+        let usage = extract_usage_metadata(&input).unwrap();
+        assert_eq!(usage["input_tokens"], 10.0);
+        assert_eq!(usage["output_tokens"], 20.0);
+        assert_eq!(usage["total_cost_usd"], 0.01);
+        assert_eq!(usage["usage"]["cache_read"], 5);
     }
 
     #[test]

@@ -1,5 +1,8 @@
 use crate::types::{HookInput, ObservationType};
-use crate::utils::{generate_session_id, generate_tags, generate_trace_name, truncate};
+use crate::utils::{
+    extract_usage_metadata, generate_session_id, generate_tags, generate_trace_name, hostname,
+    resolved_model, truncate,
+};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use opentelemetry::trace::{
@@ -40,6 +43,8 @@ pub mod attrs {
     pub const OBSERVATION_LEVEL: &str = "langfuse.observation.level";
     pub const OBSERVATION_METADATA: &str = "langfuse.observation.metadata";
     pub const OBSERVATION_MODEL: &str = "langfuse.observation.model.name";
+    pub const OBSERVATION_USAGE_DETAILS: &str = "langfuse.observation.usage_details";
+    pub const OBSERVATION_COST_DETAILS: &str = "langfuse.observation.cost_details";
     pub const TRACE_INPUT: &str = "langfuse.trace.input";
     pub const TRACE_OUTPUT: &str = "langfuse.trace.output";
     pub const TRACE_NAME: &str = "langfuse.trace.name";
@@ -47,6 +52,9 @@ pub mod attrs {
     pub const SESSION_ID: &str = "langfuse.session.id";
     pub const USER_ID: &str = "langfuse.user.id";
     pub const VERSION: &str = "langfuse.version";
+    pub const GEN_AI_INPUT_TOKENS: &str = "gen_ai.usage.input_tokens";
+    pub const GEN_AI_OUTPUT_TOKENS: &str = "gen_ai.usage.output_tokens";
+    pub const GEN_AI_TOTAL_TOKENS: &str = "gen_ai.usage.total_tokens";
     /// Mark span as logical root despite a synthetic remote parent span id.
     pub const AS_ROOT: &str = "langfuse.internal.as_root";
     pub const IS_APP_ROOT: &str = "langfuse.internal.is_app_root";
@@ -226,6 +234,11 @@ pub struct ObservationBuilder {
     model: Option<String>,
     level: Option<String>,
     metadata: HashMap<String, JsonValue>,
+    usage_details: Option<JsonValue>,
+    cost_details: Option<JsonValue>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    total_tokens: Option<i64>,
     trace_input: Option<JsonValue>,
     trace_output: Option<JsonValue>,
 }
@@ -240,6 +253,11 @@ impl ObservationBuilder {
             model: None,
             level: None,
             metadata: HashMap::new(),
+            usage_details: None,
+            cost_details: None,
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
             trace_input: None,
             trace_output: None,
         }
@@ -260,11 +278,6 @@ impl ObservationBuilder {
         self
     }
 
-    pub fn model(mut self, m: Option<String>) -> Self {
-        self.model = m;
-        self
-    }
-
     pub fn level(mut self, l: impl Into<String>) -> Self {
         self.level = Some(l.into());
         self
@@ -272,6 +285,104 @@ impl ObservationBuilder {
 
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<JsonValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_hook_model(mut self, input: &HookInput) -> Self {
+        self.model = resolved_model(input);
+        if let Some(ref model) = input.model {
+            self.metadata
+                .insert("model".to_string(), JsonValue::String(model.clone()));
+        }
+        if let Some(ref model_id) = input.model_id {
+            self.metadata
+                .insert("model_id".to_string(), JsonValue::String(model_id.clone()));
+        }
+        if let Some(ref params) = input.model_params {
+            if let Ok(value) = serde_json::to_value(params) {
+                self.metadata.insert("model_params".to_string(), value);
+            }
+        }
+        self
+    }
+
+    pub fn with_hook_usage(mut self, input: &HookInput) -> Self {
+        let input_tokens = first_token_count(&[
+            input.input_tokens,
+            input.prompt_tokens,
+            nested_f64(
+                input.usage.as_ref(),
+                &["input_tokens", "prompt_tokens", "input"],
+            ),
+            nested_f64(
+                input.token_usage.as_ref(),
+                &["input_tokens", "prompt_tokens", "input"],
+            ),
+        ]);
+        let output_tokens = first_token_count(&[
+            input.output_tokens,
+            input.completion_tokens,
+            nested_f64(
+                input.usage.as_ref(),
+                &["output_tokens", "completion_tokens", "output"],
+            ),
+            nested_f64(
+                input.token_usage.as_ref(),
+                &["output_tokens", "completion_tokens", "output"],
+            ),
+        ]);
+        let total_tokens = first_token_count(&[
+            input.total_tokens,
+            nested_f64(input.usage.as_ref(), &["total_tokens", "total"]),
+            nested_f64(input.token_usage.as_ref(), &["total_tokens", "total"]),
+            match (input_tokens, output_tokens) {
+                (Some(i), Some(o)) => Some((i + o) as f64),
+                _ => None,
+            },
+        ]);
+
+        self.input_tokens = input_tokens;
+        self.output_tokens = output_tokens;
+        self.total_tokens = total_tokens;
+
+        let mut usage_details = serde_json::Map::new();
+        if let Some(v) = input_tokens {
+            usage_details.insert("input".to_string(), json!(v));
+        }
+        if let Some(v) = output_tokens {
+            usage_details.insert("output".to_string(), json!(v));
+        }
+        if let Some(v) = total_tokens {
+            usage_details.insert("total".to_string(), json!(v));
+        }
+        if !usage_details.is_empty() {
+            self.usage_details = Some(JsonValue::Object(usage_details));
+        }
+
+        let cost = input
+            .total_cost_usd
+            .or(input.cost_usd)
+            .or_else(|| {
+                nested_f64(
+                    input.usage.as_ref(),
+                    &["total_cost_usd", "cost_usd", "cost"],
+                )
+            })
+            .or_else(|| {
+                nested_f64(
+                    input.token_usage.as_ref(),
+                    &["total_cost_usd", "cost_usd", "cost"],
+                )
+            });
+        if let Some(cost) = cost {
+            self.cost_details = Some(json!({ "total": cost }));
+            self.metadata.insert("cost_usd".to_string(), json!(cost));
+        }
+
+        if let Some(usage_meta) = extract_usage_metadata(input) {
+            self.metadata.insert("usage".to_string(), usage_meta);
+        }
+
         self
     }
 
@@ -311,6 +422,27 @@ impl ObservationBuilder {
         if let Some(ref level) = self.level {
             attrs_vec.push(KeyValue::new(attrs::OBSERVATION_LEVEL, level.clone()));
         }
+        if let Some(ref usage) = self.usage_details {
+            attrs_vec.push(KeyValue::new(
+                attrs::OBSERVATION_USAGE_DETAILS,
+                serialize_value(usage),
+            ));
+        }
+        if let Some(ref cost) = self.cost_details {
+            attrs_vec.push(KeyValue::new(
+                attrs::OBSERVATION_COST_DETAILS,
+                serialize_value(cost),
+            ));
+        }
+        if let Some(tokens) = self.input_tokens {
+            attrs_vec.push(KeyValue::new(attrs::GEN_AI_INPUT_TOKENS, tokens));
+        }
+        if let Some(tokens) = self.output_tokens {
+            attrs_vec.push(KeyValue::new(attrs::GEN_AI_OUTPUT_TOKENS, tokens));
+        }
+        if let Some(tokens) = self.total_tokens {
+            attrs_vec.push(KeyValue::new(attrs::GEN_AI_TOTAL_TOKENS, tokens));
+        }
         if let Some(ref ti) = self.trace_input {
             attrs_vec.push(KeyValue::new(attrs::TRACE_INPUT, serialize_value(ti)));
         }
@@ -320,6 +452,33 @@ impl ObservationBuilder {
         attrs_vec.extend(flatten_metadata(&self.metadata));
         attrs_vec
     }
+}
+
+fn first_token_count(candidates: &[Option<f64>]) -> Option<i64> {
+    candidates
+        .iter()
+        .copied()
+        .flatten()
+        .find(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as i64)
+}
+
+fn nested_f64(value: Option<&JsonValue>, keys: &[&str]) -> Option<f64> {
+    let object = value?.as_object()?;
+    for key in keys {
+        if let Some(v) = object.get(*key) {
+            if let Some(n) = v.as_f64() {
+                return Some(n);
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(n as f64);
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(n as f64);
+            }
+        }
+    }
+    None
 }
 
 /// Active conversation-scoped observation context.
@@ -431,6 +590,18 @@ fn root_io_from_hook(input: &HookInput) -> (Option<JsonValue>, Option<JsonValue>
             })),
             None,
         ),
+        Some("preCompact") => (
+            Some(json!({
+                "trigger": input.trigger,
+                "context_usage_percent": input.context_usage_percent,
+                "context_tokens": input.context_tokens,
+                "context_window_size": input.context_window_size,
+                "message_count": input.message_count,
+                "messages_to_compact": input.messages_to_compact,
+                "is_first_compaction": input.is_first_compaction,
+            })),
+            None,
+        ),
         _ => (None, None),
     }
 }
@@ -445,23 +616,27 @@ where
     let conversation_key = input
         .conversation_id
         .as_deref()
+        .or(input.session_id.as_deref())
         .unwrap_or("unknown")
         .to_string();
     let otel_trace_id = create_trace_id(&conversation_key);
-    let session_id = generate_session_id(
-        input.session_id.as_deref(),
-        input.workspace_roots.as_deref(),
-    );
+    let host = hostname();
+    let native_session = input
+        .session_id
+        .as_deref()
+        .or(input.conversation_id.as_deref());
+    let session_id = generate_session_id(native_session, input.workspace_roots.as_deref());
     let hook_name = input.hook_event_name.as_deref().unwrap_or("cursor-hook");
     let tags = generate_tags(hook_name, input);
+    let model_name = resolved_model(input);
 
     let trace_name = if input.prompt.as_deref().filter(|p| !p.is_empty()).is_some() {
-        generate_trace_name(input.prompt.as_deref(), input.model.as_deref())
+        generate_trace_name(input.prompt.as_deref(), model_name.as_deref())
     } else {
         format!(
             "{} - {}",
             hook_name,
-            input.model.as_deref().unwrap_or("Agent")
+            model_name.as_deref().unwrap_or("Agent")
         )
     };
     let trace_name = truncate(&trace_name, 200);
@@ -490,6 +665,7 @@ where
         meta_kv("hook_event_name", hook_name),
         meta_kv("conversation_id", conversation_key.clone()),
         meta_kv("session_id", session_id),
+        meta_kv("hostname", truncate(&host, 200)),
     ];
 
     let (root_input, root_output) = root_io_from_hook(input);
@@ -500,6 +676,14 @@ where
     }
     if let Some(ref model) = input.model {
         root_attrs.push(meta_kv("model", truncate(model, 200)));
+    }
+    if let Some(ref model_id) = input.model_id {
+        root_attrs.push(meta_kv("model_id", truncate(model_id, 200)));
+    }
+    if let Some(ref params) = input.model_params {
+        if let Ok(serialized) = serde_json::to_string(params) {
+            root_attrs.push(meta_kv("model_params", truncate(&serialized, 1000)));
+        }
     }
     if let Some(ref gid) = input.generation_id {
         root_attrs.push(meta_kv("generation_id", truncate(gid, 200)));
@@ -512,6 +696,9 @@ where
             "workspace_roots",
             serde_json::to_string(roots).unwrap_or_default(),
         ));
+    }
+    if let Some(usage_meta) = extract_usage_metadata(input) {
+        root_attrs.push(meta_kv("usage", truncate(&usage_meta.to_string(), 2000)));
     }
 
     let span_context = SpanContext::new(

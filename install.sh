@@ -151,6 +151,7 @@ write_builtin_hooks_template() {
     "beforeReadFile": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
     "afterFileEdit": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
     "stop": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
+    "preCompact": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
     "beforeTabFileRead": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
     "afterTabFileEdit": [{ "command": "~/.cursor/bin/cursor-langfuse" }]
   }

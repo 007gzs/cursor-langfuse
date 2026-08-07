@@ -51,6 +51,11 @@
         "command": "~/.cursor/bin/cursor-langfuse"
       }
     ],
+    "preCompact": [
+      {
+        "command": "~/.cursor/bin/cursor-langfuse"
+      }
+    ],
     "beforeTabFileRead": [
       {
         "command": "~/.cursor/bin/cursor-langfuse"
