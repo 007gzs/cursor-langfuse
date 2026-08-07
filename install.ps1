@@ -113,6 +113,7 @@ function Upsert-EnvFile {
     New-Item -ItemType Directory -Force -Path $CursorDir | Out-Null
 
     $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add("")
     if (Test-Path -LiteralPath $EnvFile) {
         Get-Content -LiteralPath $EnvFile | ForEach-Object {
             if ($_ -notmatch '^(LANGFUSE_SECRET_KEY|LANGFUSE_PUBLIC_KEY|LANGFUSE_BASE_URL)=') {
