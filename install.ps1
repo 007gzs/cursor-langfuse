@@ -128,38 +128,22 @@ function Upsert-EnvFile {
     Write-Info "Wrote $EnvFile"
 }
 
-function Get-HooksTemplate {
-    param(
-        [string]$Repo,
-        [string]$Version,
-        [string]$ScriptRoot
+function Get-HookEvents {
+    return @(
+        "beforeSubmitPrompt"
+        "afterAgentResponse"
+        "afterAgentThought"
+        "beforeShellExecution"
+        "afterShellExecution"
+        "beforeMCPExecution"
+        "afterMCPExecution"
+        "beforeReadFile"
+        "afterFileEdit"
+        "stop"
+        "preCompact"
+        "beforeTabFileRead"
+        "afterTabFileEdit"
     )
-
-    if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) {
-        $scriptHooks = Join-Path $ScriptRoot "hooks.json"
-        if (Test-Path -LiteralPath $scriptHooks) {
-            return Get-Content -Raw -LiteralPath $scriptHooks
-        }
-    }
-
-    $urls = @(
-        "https://raw.githubusercontent.com/$Repo/v$Version/hooks.json",
-        "https://raw.githubusercontent.com/$Repo/master/hooks.json"
-    )
-
-    foreach ($url in $urls) {
-        try {
-            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -Headers @{
-                "User-Agent" = "cursor-langfuse-install"
-            }
-            if ($null -ne $resp -and -not [string]::IsNullOrWhiteSpace($resp.Content)) {
-                return $resp.Content
-            }
-        } catch {
-            # try next
-        }
-    }
-    throw "failed to download hooks.json"
 }
 
 function Convert-HookEntryToJson($Entry) {
@@ -206,27 +190,17 @@ function Get-HookEventNames($HooksObject) {
 
 function Merge-Hooks {
     param(
-        [string]$TemplateJson,
         [string]$HookCommand,
         [string]$HooksFile,
         [string]$CursorDir
     )
 
-    if ([string]::IsNullOrWhiteSpace($TemplateJson)) {
-        throw "hooks template is empty"
-    }
-
-    $template = $TemplateJson | ConvertFrom-Json
-    if ($null -eq $template.hooks) {
-        throw "hooks template missing 'hooks' object"
-    }
-
-    foreach ($event in (Get-HookEventNames $template.hooks)) {
-        foreach ($entry in @($template.hooks.$event)) {
-            if ($null -ne $entry -and $entry.command -and ($entry.command -match "cursor-langfuse")) {
-                $entry.command = $HookCommand
-            }
-        }
+    $templateEvents = Get-HookEvents
+    $templateHooks = [ordered]@{}
+    foreach ($event in $templateEvents) {
+        $templateHooks[$event] = @(
+            [pscustomobject]@{ command = $HookCommand }
+        )
     }
 
     if (Test-Path -LiteralPath $HooksFile) {
@@ -255,7 +229,7 @@ function Merge-Hooks {
 
     $mergedHooks = [ordered]@{}
     $allEvents = @(
-        (Get-HookEventNames $existing.hooks) + (Get-HookEventNames $template.hooks) |
+        (Get-HookEventNames $existing.hooks) + $templateEvents |
             Select-Object -Unique
     )
 
@@ -277,9 +251,8 @@ function Merge-Hooks {
         )
 
         $incoming = @()
-        $templateNames = Get-HookEventNames $template.hooks
-        if ($templateNames -contains $event) {
-            $incoming = @($template.hooks.$event)
+        if ($templateHooks.Contains($event)) {
+            $incoming = @($templateHooks[$event])
         }
 
         $mergedHooks[$event] = @($filtered + $incoming)
@@ -325,14 +298,8 @@ function Install-CursorLangfuse {
     $HooksFile = Join-Path $CursorDir "hooks.json"
     $BinName = "cursor-langfuse.exe"
 
-    # $PSScriptRoot is empty when run via irm/iex; only set for local .\install.ps1
-    $ScriptRoot = $null
-    if ($null -ne $PSScriptRoot -and -not [string]::IsNullOrWhiteSpace([string]$PSScriptRoot)) {
-        $ScriptRoot = [string]$PSScriptRoot
-    }
-
     $Target = Get-Target
-    $HookCommand = "~/.cursor/bin/$BinName"
+    $HookCommand = Join-Path $BinDir $BinName
     Write-Info "Detected target: $Target"
 
     $SecretKey = Get-EnvOrPrompt -Name "LANGFUSE_SECRET_KEY" -PromptText "LANGFUSE_SECRET_KEY"
@@ -356,9 +323,7 @@ function Install-CursorLangfuse {
     }
     Write-Info "Installed $Dest"
 
-    $TemplateJson = Get-HooksTemplate -Repo $Repo -Version $Version -ScriptRoot $ScriptRoot
-    Merge-Hooks -TemplateJson $TemplateJson -HookCommand $HookCommand `
-        -HooksFile $HooksFile -CursorDir $CursorDir
+    Merge-Hooks -HookCommand $HookCommand -HooksFile $HooksFile -CursorDir $CursorDir
 
     Write-Info "Done. Restart Cursor to load the new hooks."
 }

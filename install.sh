@@ -7,7 +7,6 @@ set -euo pipefail
 
 REPO="007gzs/cursor-langfuse"
 GITHUB_API="https://api.github.com/repos/${REPO}"
-GITHUB_RAW="https://raw.githubusercontent.com/${REPO}"
 CURSOR_DIR="${HOME}/.cursor"
 BIN_DIR="${CURSOR_DIR}/bin"
 ENV_FILE="${CURSOR_DIR}/.env"
@@ -122,111 +121,47 @@ upsert_env_file() {
   info "Wrote ${ENV_FILE}"
 }
 
-is_nonempty_json_file() {
-  local path="$1"
-  [[ -f "$path" && -s "$path" ]] || return 1
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$path" 2>/dev/null
-  elif command -v python >/dev/null 2>&1; then
-    python -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$path" 2>/dev/null
-  else
-    # Best-effort without Python: must look like a JSON object.
-    grep -q '{' "$path"
-  fi
-}
-
-write_builtin_hooks_template() {
-  local dest="$1"
-  cat >"$dest" <<'EOF'
-{
-  "version": 1,
-  "hooks": {
-    "beforeSubmitPrompt": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "afterAgentResponse": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "afterAgentThought": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "beforeShellExecution": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "afterShellExecution": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "beforeMCPExecution": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "afterMCPExecution": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "beforeReadFile": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "afterFileEdit": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "stop": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "preCompact": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "beforeTabFileRead": [{ "command": "~/.cursor/bin/cursor-langfuse" }],
-    "afterTabFileEdit": [{ "command": "~/.cursor/bin/cursor-langfuse" }]
-  }
-}
-EOF
-}
-
-fetch_hooks_template() {
-  local dest="$1"
-  local script_dir=""
-  local candidate
-
-  # Local checkout first (works for `bash install.sh` / `./install.sh`).
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-  for candidate in \
-      "${script_dir:+$script_dir/hooks.json}" \
-      "./hooks.json" \
-      "$(pwd)/hooks.json"
-  do
-    [[ -n "$candidate" ]] || continue
-    if is_nonempty_json_file "$candidate"; then
-      cp "$candidate" "$dest"
-      info "Using hooks template: ${candidate}"
-      return 0
-    fi
-  done
-
-  # Then try release tag / master from GitHub.
-  local url
-  for url in \
-      "${GITHUB_RAW}/v${VERSION}/hooks.json" \
-      "${GITHUB_RAW}/master/hooks.json"
-  do
-    if download "$url" "$dest" 2>/dev/null && is_nonempty_json_file "$dest"; then
-      info "Downloaded hooks template: ${url}"
-      return 0
-    fi
-    rm -f "$dest"
-  done
-
-  warn "Could not fetch hooks.json; using built-in template"
-  write_builtin_hooks_template "$dest"
-}
+# Hook events managed by this installer (command filled in at merge time).
+HOOK_EVENTS=(
+  beforeSubmitPrompt
+  afterAgentResponse
+  afterAgentThought
+  beforeShellExecution
+  afterShellExecution
+  beforeMCPExecution
+  afterMCPExecution
+  beforeReadFile
+  afterFileEdit
+  stop
+  preCompact
+  beforeTabFileRead
+  afterTabFileEdit
+)
 
 merge_hooks() {
-  local template="$1"
   if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then
     error "python3 (or python) is required to merge hooks.json"
-  fi
-  if ! is_nonempty_json_file "$template"; then
-    error "hooks template is missing or invalid: ${template}"
   fi
   local py
   py="$(command -v python3 || command -v python)"
 
-  HOOK_COMMAND="$HOOK_COMMAND" HOOKS_FILE="$HOOKS_FILE" TEMPLATE="$template" \
+  local events_csv
+  events_csv="$(IFS=,; echo "${HOOK_EVENTS[*]}")"
+
+  HOOK_COMMAND="$HOOK_COMMAND" HOOKS_FILE="$HOOKS_FILE" HOOK_EVENTS="$events_csv" \
   "$py" - <<'PY'
 import json, os, re, pathlib
 
 hook_command = os.environ["HOOK_COMMAND"]
 hooks_path = pathlib.Path(os.environ["HOOKS_FILE"])
-template_path = pathlib.Path(os.environ["TEMPLATE"])
+events = [e for e in os.environ["HOOK_EVENTS"].split(",") if e]
 
-with template_path.open(encoding="utf-8") as f:
-    template = json.load(f)
+template = {
+    "version": 1,
+    "hooks": {event: [{"command": hook_command}] for event in events},
+}
 
-# Adapt command paths for this platform.
-for entries in template.get("hooks", {}).values():
-    for entry in entries:
-        if isinstance(entry, dict) and "command" in entry:
-            cmd = entry["command"]
-            if "cursor-langfuse" in cmd:
-                entry["command"] = hook_command
-
-existing = {"version": template.get("version", 1), "hooks": {}}
+existing = {"version": 1, "hooks": {}}
 if hooks_path.is_file():
     raw = hooks_path.read_text(encoding="utf-8").strip()
     if raw:
@@ -241,14 +176,14 @@ if hooks_path.is_file():
     else:
         print(f"warning: {hooks_path} is empty; recreating", flush=True)
 
-existing.setdefault("version", template.get("version", 1))
+existing.setdefault("version", 1)
 if not isinstance(existing.get("hooks"), dict):
     existing["hooks"] = {}
 existing.setdefault("hooks", {})
 
 marker = re.compile(r"cursor-langfuse(\.exe)?$")
 
-for event, entries in template.get("hooks", {}).items():
+for event, entries in template["hooks"].items():
     bucket = existing["hooks"].setdefault(event, [])
     if not isinstance(bucket, list):
         bucket = []
@@ -292,11 +227,7 @@ main() {
   rm -f "$tmp"
   info "Installed ${BIN_DIR}/${BIN_NAME}"
 
-  local hooks_tmp
-  hooks_tmp="$(mktemp)"
-  fetch_hooks_template "$hooks_tmp"
-  merge_hooks "$hooks_tmp"
-  rm -f "$hooks_tmp"
+  merge_hooks
 
   info "Done. Restart Cursor to load the new hooks."
 }
