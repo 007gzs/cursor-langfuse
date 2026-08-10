@@ -32,8 +32,6 @@ pub struct HookInput {
     pub workspace_roots: Option<Vec<String>>,
     pub cursor_version: Option<String>,
     pub user_email: Option<String>,
-    /// Path to the conversation transcript JSONL (Cursor may send this on Windows).
-    pub transcript_path: Option<String>,
     /// preCompact: context window usage percent (0-100).
     pub context_usage_percent: Option<f64>,
     /// preCompact: current context token count.

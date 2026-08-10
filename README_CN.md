@@ -104,6 +104,7 @@ Trace 会按 Cursor session 与工作区聚合，便于在 Langfuse 中查看同
 2. 放到 `~/.cursor/bin/cursor-langfuse`（Windows 加 `.exe`），Unix 下赋予可执行权限
 3. 按上文配置 `~/.cursor/.env`
 4. 将 [`hooks.json`](hooks.json) 合并进 `~/.cursor/hooks.json`（或直接跑安装脚本）
+5. **仅 Windows：** 在区域设置中开启 **“使用 Unicode UTF-8 提供全球语言支持”**（设置 → 时间和语言 → 语言和区域 → 管理语言设置 → 更改系统区域设置），然后重启 Windows / Cursor。未开启时，中文等非 ASCII 内容经 Hook stdin 可能乱码或导致 JSON 解析失败。
 
 ### 从源码编译
 

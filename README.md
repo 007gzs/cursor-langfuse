@@ -104,6 +104,7 @@ Traces are grouped by Cursor session and workspace so related hook events show u
 2. Place it at `~/.cursor/bin/cursor-langfuse` (add `.exe` on Windows) and make it executable on Unix
 3. Configure `~/.cursor/.env` as above
 4. Merge [`hooks.json`](hooks.json) into `~/.cursor/hooks.json` (or run the install script)
+5. **Windows only:** enable **Beta: Use Unicode UTF-8 for worldwide language support** (Settings → Time & language → Language & region → Administrative language settings → Change system locale), then restart Windows / Cursor. Without this, non-ASCII text in hook stdin can be corrupted on Chinese (and other non-UTF-8) locales.
 
 ### Build from source
 

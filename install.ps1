@@ -288,6 +288,44 @@ function Merge-Hooks {
     Write-Info "Merged hooks into $HooksFile"
 }
 
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function Set-SystemUtf8CodePage {
+    Write-Info "Setting system code page to UTF-8 (65001)"
+    $regCmds = @(
+        'reg add "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v ACP /t REG_SZ /d 65001 /f'
+        'reg add "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v OEMCP /t REG_SZ /d 65001 /f'
+        'reg add "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v MACCP /t REG_SZ /d 65001 /f'
+    )
+    if (Test-IsAdministrator) {
+        foreach ($cmd in $regCmds) {
+            cmd.exe /c $cmd | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "failed to set system code page: $cmd (exit $LASTEXITCODE)"
+            }
+        }
+        return
+    }
+    Write-Info "Not running as administrator; prompting for elevation (UAC)..."
+    $joined = ($regCmds -join " & ")
+    try {
+        $proc = Start-Process -FilePath "cmd.exe" `
+            -ArgumentList @("/c", $joined) `
+            -Verb RunAs `
+            -Wait `
+            -PassThru
+        if ($null -eq $proc -or $proc.ExitCode -ne 0) {
+            $code = if ($null -eq $proc) { "unknown" } else { $proc.ExitCode }
+            Write-Host "warning: failed to set system code page (exit $code); continuing install"
+        }
+    } catch {
+        Write-Host "warning: elevation cancelled or failed; skipped system code page setting"
+    }
+}
+
 function Install-CursorLangfuse {
     $ErrorActionPreference = "Stop"
 
@@ -325,6 +363,8 @@ function Install-CursorLangfuse {
     Write-Info "Installed $Dest"
 
     Merge-Hooks -HookCommand $HookCommand -HooksFile $HooksFile -CursorDir $CursorDir
+
+    Set-SystemUtf8CodePage
 
     Write-Info "Done. Restart Cursor to load the new hooks."
 }
